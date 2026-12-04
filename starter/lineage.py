@@ -34,7 +34,9 @@ def build_run_event(context: RunContext, event_type: str, inputs: list[DatasetRe
     if event_type not in {"START", "COMPLETE", "FAIL"}:
         raise ValueError("Loại sự kiện lineage chưa được hỗ trợ")
     sources = [dataset(ref) for ref in sorted(inputs)]
-    raise NotImplementedError("TODO CP4: build_run_event")
+    successful = event_type == "COMPLETE"
+    sinks = [dataset(ref, column_lineage_facet(ref, column_edges)) for ref in sorted(outputs)] if successful else []
+    return to_wire(context,event_type,sources,sinks)
 
 
 def trace_impact(events: list[dict], origin: ColumnRef, run_ids: set[str],
@@ -50,4 +52,28 @@ def trace_impact(events: list[dict], origin: ColumnRef, run_ids: set[str],
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch5 s45–s58, Ch7 s75–s77 và s96.
     """
-    raise NotImplementedError("TODO CP4: trace_impact")
+    grouped=defaultdict(list)
+    for event in events:
+        rid=event.get("run",{}).get("runId")
+        if rid in run_ids: grouped[rid].append(event)
+    observed=set()
+    for batch in grouped.values():
+        batch=sorted(batch,key=lambda e:e.get("eventTime",""))
+        if len(batch)!=2 or [e.get("eventType") for e in batch] != ["START","COMPLETE"]: continue
+        if batch[0].get("job") != batch[1].get("job"): continue
+        for output in batch[1].get("outputs",[]):
+            facet=output.get("facets",{}).get("columnLineage",{})
+            for field,data in facet.get("fields",{}).items():
+                target=ColumnRef(output["namespace"],output["name"],field)
+                for src in data.get("inputFields",[]):
+                    observed.add(ColumnEdge(ColumnRef(src["namespace"],src["name"],src["field"]),target))
+    union=observed | set(expected_edges)
+    confirmed=reachable(origin,observed); possible=reachable(origin,union)
+    impacts={};paths={}
+    for node,path in possible.items():
+        if node==origin: continue
+        key=f"{node.name}/{node.field}"
+        impacts[key]="CONFIRMED_IMPACT" if node in confirmed else "POSSIBLE_IMPACT"
+        paths[key]=path
+    coverage=f"{len(observed & set(expected_edges))}/{len(expected_edges)}"
+    return ImpactResult(coverage,sorted(observed),impacts,paths)

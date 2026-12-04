@@ -23,9 +23,26 @@ def classify_changes(base: Contract, proposed: Contract) -> list[Change]:
     for field in sorted(new.keys() - old.keys()):
         classification = "BREAKING" if new[field].get("required") else "COMPATIBLE"
         changes.append(Change(field, "ADD", classification, after=new[field]))
-    # Cột chung: dùng logical_type, enum, required, description, classification.
-    # Khóa chính: so contract_primary_key(base) với contract_primary_key(proposed).
-    raise NotImplementedError("TODO CP3: classify_changes")
+    for field in sorted(old.keys() & new.keys()):
+        a,b=old[field],new[field]
+        ta,tb=logical_type(a),logical_type(b)
+        if ta != tb:
+            compatible=(ta,tb)==("int","bigint")
+            changes.append(Change(field,"TYPE","COMPATIBLE" if compatible else "BREAKING",ta,tb))
+        if a.get("required",False) != b.get("required",False):
+            breaking=bool(b.get("required"))
+            changes.append(Change(field,"REQUIRED","BREAKING" if breaking else "COMPATIBLE",a.get("required",False),b.get("required",False)))
+        ea,eb=enum(a),enum(b)
+        if ea != eb:
+            compatible=ea is not None and eb is not None and set(ea) <= set(eb)
+            changes.append(Change(field,"ENUM","COMPATIBLE" if compatible else "BREAKING",ea,eb))
+        if a.get("description") != b.get("description"):
+            changes.append(Change(field,"DESCRIPTION","COMPATIBLE",a.get("description"),b.get("description")))
+        if a.get("classification") != b.get("classification"):
+            changes.append(Change(field,"CLASSIFICATION","COMPATIBLE",a.get("classification"),b.get("classification")))
+    if contract_primary_key(base) != contract_primary_key(proposed):
+        changes.append(Change("primaryKey","PRIMARY_KEY","BREAKING",contract_primary_key(base),contract_primary_key(proposed)))
+    return changes
 
 
 def required_bump(changes: list[Change]) -> Literal["major", "minor", "patch"]:
@@ -36,7 +53,9 @@ def required_bump(changes: list[Change]) -> Literal["major", "minor", "patch"]:
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch4 s32–s44, Ch6 s59–s66 và s95.
     """
-    raise NotImplementedError("TODO CP3: required_bump")
+    if any(c.classification == "BREAKING" for c in changes): return "major"
+    if any(c.kind != "DESCRIPTION" for c in changes): return "minor"
+    return "patch"
 
 
 def contract_gate(base: Contract, proposed: Contract, migration: Migration | None,
@@ -58,4 +77,22 @@ def contract_gate(base: Contract, proposed: Contract, migration: Migration | Non
             or base.document["id"] != proposed.document["id"]):
         return CiResult("BLOCK", "INVALID_CONTRACT")
     changes = classify_changes(base, proposed)
-    raise NotImplementedError("TODO CP3: contract_gate")
+    oldv,newv=version(base),version(proposed)
+    bump=required_bump(changes)
+    major_increased=newv[0]>oldv[0]
+    if any(c.classification == "BREAKING" for c in changes) and not major_increased:
+        return CiResult("BLOCK","BREAKING_REQUIRES_MAJOR",changes=changes)
+    if (bump=="major" and not major_increased) or (bump=="minor" and (newv[0],newv[1]) <= (oldv[0],oldv[1])) or (bump=="patch" and newv <= oldv):
+        return CiResult("BLOCK","VERSION_BUMP_TOO_SMALL",changes=changes)
+    if major_increased:
+        approved={a.consumer_id for a in trusted_approvals if a.to_version==proposed.document["version"] and a.candidate_sha256==proposed.sha256}
+        if not ownership.required_consumers <= approved:
+            return CiResult("BLOCK","MISSING_CONSUMER_APPROVAL",changes=changes)
+        if not migration_matches(base,proposed,migration):
+            return CiResult("BLOCK","MIGRATION_MISMATCH",changes=changes)
+        if not fixture_valid(proposed,rows,migration):
+            return CiResult("BLOCK","FIXTURE_FAILED","FAIL",changes)
+        return CiResult("PASS","MIGRATION_VERIFIED","PASS",changes)
+    if not fixture_valid(proposed,rows):
+        return CiResult("BLOCK","FIXTURE_FAILED","FAIL",changes)
+    return CiResult("PASS","COMPATIBLE_CHANGE","PASS",changes)
